@@ -1,8 +1,3 @@
-variable "cert_manager_version" {
-  description = "Version of Cert-Manager"
-  type        = string
-  default     = ""
-}
 
 variable "cluster_name" {
   description = "The name of the EKS cluster"
@@ -16,14 +11,20 @@ variable "env" {
   default     = ""
 }
 
-variable "lb_controller_version" {
-  description = "Version of Load Balancer Controller"
+variable "gateway_api_version" {
+  description = "Gateway API standard CRDs version (release tag of kubernetes-sigs/gateway-api)"
   type        = string
-  default     = ""
+  default     = "v1.6.0"
 }
 
-variable "nginx_ingress_version" {
-  description = "Version of NGINX Ingress Controller"
+variable "gateway_class_name" {
+  description = "Name of the cluster-wide GatewayClass for ALB Gateways"
+  type        = string
+  default     = "aws-alb"
+}
+
+variable "lb_controller_version" {
+  description = "Version of Load Balancer Controller (Helm chart = app version since v3). Its CRDs are installed from the same tag"
   type        = string
   default     = ""
 }

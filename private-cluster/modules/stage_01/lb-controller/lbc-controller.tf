@@ -52,6 +52,9 @@ resource "aws_iam_policy" "lbc_controller" {
           "ec2:DescribeTags",
           "ec2:GetCoipPoolUsage",
           "ec2:DescribeCoipPools",
+          "ec2:GetSecurityGroupsForVpc",
+          "ec2:DescribeIpamPools",
+          "ec2:DescribeRouteTables",
           "elasticloadbalancing:DescribeLoadBalancers",
           "elasticloadbalancing:DescribeLoadBalancerAttributes",
           "elasticloadbalancing:DescribeListeners",
@@ -63,7 +66,8 @@ resource "aws_iam_policy" "lbc_controller" {
           "elasticloadbalancing:DescribeTargetGroupAttributes",
           "elasticloadbalancing:DescribeTargetHealth",
           "elasticloadbalancing:DescribeTags",
-          "elasticloadbalancing:DescribeTrustStores"
+          "elasticloadbalancing:DescribeTrustStores",
+          "elasticloadbalancing:DescribeCapacityReservation"
         ]
         Resource = "*"
       },
@@ -212,7 +216,10 @@ resource "aws_iam_policy" "lbc_controller" {
           "elasticloadbalancing:DeleteLoadBalancer",
           "elasticloadbalancing:ModifyTargetGroup",
           "elasticloadbalancing:ModifyTargetGroupAttributes",
-          "elasticloadbalancing:DeleteTargetGroup"
+          "elasticloadbalancing:DeleteTargetGroup",
+          "elasticloadbalancing:ModifyListenerAttributes",
+          "elasticloadbalancing:ModifyCapacityReservation",
+          "elasticloadbalancing:ModifyIpPools"
         ]
         Resource = "*"
         Condition = {
@@ -258,7 +265,8 @@ resource "aws_iam_policy" "lbc_controller" {
           "elasticloadbalancing:ModifyListener",
           "elasticloadbalancing:AddListenerCertificates",
           "elasticloadbalancing:RemoveListenerCertificates",
-          "elasticloadbalancing:ModifyRule"
+          "elasticloadbalancing:ModifyRule",
+          "elasticloadbalancing:SetRulePriorities"
         ]
         Resource = "*"
       }
@@ -279,11 +287,16 @@ resource "aws_eks_pod_identity_association" "lbc_controller" {
 }
 
 resource "helm_release" "lbc_controller" {
+  depends_on = [helm_release.gateway_api_crds]
+
   chart      = "aws-load-balancer-controller"
   name       = "aws-load-balancer-controller"
   namespace  = "kube-system"
   repository = "https://aws.github.io/eks-charts"
   version    = var.lb_controller_version
+
+  # CRDs are managed in gateway-api.tf (Helm never upgrades chart CRDs)
+  skip_crds = true
 
   set = [
     {

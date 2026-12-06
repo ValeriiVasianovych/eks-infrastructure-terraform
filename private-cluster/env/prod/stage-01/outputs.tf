@@ -68,6 +68,11 @@ output "external_alb_security_group_id" {
   description = "Internet-facing ALB security group ID"
 }
 
+output "gateway_class_name" {
+  value       = module.lb-controller.gateway_class_name
+  description = "Cluster-wide GatewayClass for ALB Gateways (Gateway API)"
+}
+
 output "internal_alb_security_group_id" {
   value       = module.security.internal_alb_security_group_id
   description = "Internal ALB security group ID"

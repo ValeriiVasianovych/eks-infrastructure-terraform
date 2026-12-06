@@ -1,18 +1,13 @@
-output "grafana_ingress_host" {
+output "grafana_hostname" {
   value       = local.grafana_hostname
-  description = "The hostname for Grafana ingress"
+  description = "Grafana hostname (internal Gateway, VPN only)"
 
-  depends_on = [kubernetes_ingress_v1.grafana]
+  depends_on = [kubernetes_manifest.http_route]
 }
 
-output "prometheus_ingress_host" {
+output "prometheus_hostname" {
   value       = local.prometheus_hostname
-  description = "The hostname for Prometheus ingress"
+  description = "Prometheus hostname (internal Gateway, VPN only)"
 
-  depends_on = [kubernetes_ingress_v1.prometheus]
-}
-
-output "private_hosted_zone_id" {
-  value       = aws_route53_zone.private.zone_id
-  description = "Private Route53 zone ID (split-horizon, same name as public zone)"
+  depends_on = [kubernetes_manifest.http_route]
 }

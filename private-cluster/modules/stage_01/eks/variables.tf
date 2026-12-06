@@ -1,8 +1,3 @@
-variable "account_id" {
-  description = "The AWS account ID"
-  type        = string
-  default     = ""
-}
 
 variable "automation_access_policy_arn" {
   description = "The ARN of the access policy for automation role"
@@ -55,12 +50,6 @@ variable "env" {
 variable "external_alb_security_group_id" {
   description = "Internet-facing ALB security group allowed to reach pod IPs"
   type        = string
-}
-
-variable "ingress_ports" {
-  description = "Unused on the private cluster. API ingress is limited to the Client VPN security group."
-  type        = list(number)
-  default     = []
 }
 
 variable "instance_types" {
@@ -120,18 +109,6 @@ variable "private_subnet_ids" {
   description = "The private subnet IDs for the EKS cluster"
   type        = list(string)
   default     = []
-}
-
-variable "public_subnet_ids" {
-  description = "The public subnet IDs for the EKS cluster"
-  type        = list(string)
-  default     = []
-}
-
-variable "region" {
-  description = "The AWS region"
-  type        = string
-  default     = ""
 }
 
 variable "vpc_cni_version" {

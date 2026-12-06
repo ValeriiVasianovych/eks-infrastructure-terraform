@@ -1,14 +1,4 @@
-variable "cluster_autoscaler_version" {
-  description = "cluster-autoscaler Helm chart version"
-  type        = string
-  default     = "9.52.1"
-}
 
-variable "external_dns_version" {
-  description = "external-dns Helm chart version"
-  type        = string
-  default     = "1.23.0"
-}
 
 variable "hosted_zone_name" {
   description = "The hosted zone name"
@@ -21,8 +11,14 @@ variable "kube_prometheus_stack_version" {
   default     = "75.15.0"
 }
 
-variable "lb_controller_version" {
-  description = "aws-load-balancer-controller Helm chart version"
+variable "app_image" {
+  description = "Container image of the public application"
   type        = string
-  default     = "1.7.2"
+  default     = "valeriivasianovych/nodejs-app:v1"
+}
+
+variable "app_replicas" {
+  description = "Number of application pods"
+  type        = number
+  default     = 2
 }

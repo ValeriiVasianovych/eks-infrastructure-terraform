@@ -1,0 +1,5 @@
+apiVersion: v2
+name: raw-manifests
+description: Applies the multi-document YAML passed in .Values.manifests as is (Gateway API CRDs, GatewayClass)
+type: application
+version: 0.1.0

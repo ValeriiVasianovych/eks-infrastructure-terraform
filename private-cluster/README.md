@@ -5,6 +5,8 @@ Terraform code for an Amazon EKS platform that has **no public administrative su
 - the Kubernetes API endpoint is private only,
 - worker nodes sit in private subnets without public IPs,
 - Grafana and Prometheus sit behind an **internal** ALB with private DNS names,
+- public applications sit behind an **internet-facing** ALB with HTTPS (wildcard ACM certificate),
+- both ALBs are managed through the **Kubernetes Gateway API** (AWS Load Balancer Controller), not Ingress,
 - operators get in through **AWS Client VPN** with mutual TLS (certificate) authentication.
 
 Two environments (`dev`, `prod`) are deployed from the same modules in two stages.
@@ -36,10 +38,12 @@ Two environments (`dev`, `prod`) are deployed from the same modules in two stage
 | Access | AWS Client VPN endpoint (UDP 443, client pool `172.16.0.0/22`, split tunnel, DNS `10.0.0.2`), certificate auth via ACM, connection logs in CloudWatch (30 days) |
 | Kubernetes | EKS 1.33, **private endpoint only**, authentication mode `API` (access entries), managed node group in private subnets |
 | Add-ons | VPC CNI, CoreDNS, kube-proxy, EKS Pod Identity Agent, Metrics Server, EBS CSI Driver |
-| Controllers | AWS Load Balancer Controller, Cluster Autoscaler (both use EKS Pod Identity) |
+| Controllers | AWS Load Balancer Controller with Gateway API (CRDs + GatewayClass `aws-alb`), Cluster Autoscaler (both use EKS Pod Identity) |
+| Load balancing | Gateway `internal` → internal ALB (HTTP, VPN only); Gateway `external` → internet-facing ALB (HTTP→HTTPS redirect, HTTPS with a wildcard ACM certificate) |
 | Storage | Default StorageClass `gp3` (EBS CSI, `WaitForFirstConsumer`, volume expansion) |
 | Monitoring | `kube-prometheus-stack` (Prometheus, Grafana, node-exporter) in namespace `monitoring` |
-| DNS | Route 53 **private** hosted zone (split-horizon) associated with the VPC |
+| Applications | `app` module: Deployment + Service + HTTPRoute, published as `https://<name>.<env>.<zone>` |
+| DNS | Existing **public** zone (looked up) + Route 53 **private** zone with the same name (split-horizon) associated with the VPC |
 | State | S3 backend, encrypted, native S3 locking (`use_lockfile = true`) |
 
 ### Security zones
@@ -55,12 +59,12 @@ flowchart LR
         subgraph VPC["VPC 10.0.0.0/16 (2 AZ)"]
             subgraph PUB["Public subnets"]
                 NAT["NAT Gateway x2"]
-                PALB["Internet-facing ALB<br/>(SG prepared, app planned)"]
+                PALB["Internet-facing ALB<br/>Gateway external, HTTPS 443"]
             end
             subgraph PRIV["Private subnets"]
                 VPN["Client VPN ENIs<br/>SG client-vpn"]
                 API["EKS API<br/>private endpoint"]
-                IALB["Internal ALB<br/>HTTP 80"]
+                IALB["Internal ALB<br/>Gateway internal, HTTP 80"]
                 NODES["Node group<br/>Grafana, Prometheus,<br/>controllers, apps"]
             end
         end
@@ -71,7 +75,8 @@ flowchart LR
     VPN -- "(2) TCP 443" --> API
     VPN -- "(3) TCP 80" --> IALB
     IALB -- "pod IPs" --> NODES
-    PALB -. "(4) planned" .-> NODES
+    ANY -- "(4) HTTPS 443" --> PALB
+    PALB -- "pod IPs" --> NODES
     NODES -- "(5) egress only" --> NAT
     ANY -. "no route: no public API, no public node IPs" .-x API
 ```
@@ -84,11 +89,11 @@ flowchart LR
 |---|---|---|
 | 1 | Operator → Client VPN | Mutual TLS: server and client certificates from ACM. Only VPC traffic goes through the tunnel (split tunnel). Every connection is logged to CloudWatch Logs. |
 | 2 | VPN → Kubernetes API | `endpoint_public_access = false`. Port 443 accepts traffic only from SG `client-vpn`. Users authenticate with IAM (`aws eks get-token`) and EKS access entries. |
-| 3 | VPN → Grafana / Prometheus | Internal ALB (`scheme = internal`) whose SG allows HTTP 80 only from SG `client-vpn`. Hostnames exist only in the private Route 53 zone. |
-| 4 | Internet → application (planned) | Internet-facing ALB SG (80/443 from `0.0.0.0/0`) is already created in the `security` module for a future public app. |
+| 3 | VPN → Grafana / Prometheus | Gateway `internal` → internal ALB whose SG allows HTTP 80 only from SG `client-vpn`. Hostnames exist only in the private Route 53 zone. Only namespaces labeled `gateway-access/internal=true` can attach routes. |
+| 4 | Internet → application | Gateway `external` → internet-facing ALB (SG: 80/443 from `0.0.0.0/0`). Port 80 only redirects to HTTPS; port 443 terminates TLS with the wildcard certificate `*.<env>.<zone>`. Only namespaces labeled `gateway-access/external=true` can attach routes, and only for hostnames under `*.<env>.<zone>`. |
 | 5 | Nodes → Internet | Nodes have no public IPs; image pulls, Helm charts and AWS API calls go through the NAT Gateway in the same AZ. |
 
-Security groups are managed by Terraform (`manage-backend-security-group-rules = false` on Ingress objects), so the Load Balancer Controller never opens extra ports by itself.
+Security groups are managed by Terraform (`manageBackendSecurityGroupRules: false` in each `LoadBalancerConfiguration`), so the Load Balancer Controller never opens extra ports by itself.
 
 ```mermaid
 sequenceDiagram
@@ -119,13 +124,13 @@ private-cluster/
 ├── project-scheme.png              # network diagram
 ├── env/
 │   ├── dev/
-│   │   ├── stage-01/               # VPC, VPN, SGs, EKS, add-ons, controllers
-│   │   │   ├── main.tf             # backend, providers, module calls
+│   │   ├── stage-01/               # VPC, VPN, SGs, EKS, add-ons, controllers, Gateway API base
+│   │   │   ├── main.tf             # required providers, backend, providers, module calls
 │   │   │   ├── variables.tf        # inputs + locals (sizes, versions)
 │   │   │   ├── outputs.tf          # consumed by stage-02 via remote state
 │   │   │   ├── datasource.tf
 │   │   │   └── terraform.tfvars
-│   │   └── stage-02/               # monitoring, private DNS, internal ALB
+│   │   └── stage-02/               # Gateways (ALBs), DNS, certificate, monitoring, apps
 │   └── prod/                       # same layout, bigger node group
 └── modules/
     ├── stage_01/
@@ -135,9 +140,11 @@ private-cluster/
     │   ├── eks/                    # cluster, node group, IAM, add-ons, SG rules
     │   ├── ebs-csi-driver/         # EBS CSI add-on, Pod Identity, gp3 StorageClass
     │   ├── cluster-autoscaler/     # Helm release + Pod Identity role
-    │   └── lb-controller/          # Helm release + Pod Identity role
+    │   └── lb-controller/          # Helm release, Pod Identity role, Gateway API CRDs + GatewayClass
     └── stage_02/
-        └── monitoring/             # kube-prometheus-stack, Ingresses, Route 53
+        ├── gateways/               # Gateways internal/external, private zone, wildcard ACM, redirect
+        ├── monitoring/             # kube-prometheus-stack, HTTPRoutes, private DNS records
+        └── app/                    # Deployment, Service, HTTPRoute, DNS records (public + private)
 ```
 
 ---
@@ -154,16 +161,38 @@ private-cluster/
 | `eks` | Cluster, node group, IAM roles, OIDC provider, access entry for the CI/CD role, EKS add-ons, SG rules (VPN → API 443, ALBs → pods) | `endpoint_private_access = true`, `endpoint_public_access = false` |
 | `ebs-csi-driver` | EBS CSI add-on, Pod Identity role (+ KMS permissions), `gp3` default StorageClass | Removes the default flag from the built-in `gp2` class |
 | `cluster-autoscaler` | Helm chart `cluster-autoscaler`, Pod Identity role | Auto-discovers the node group by cluster name |
-| `lb-controller` | Helm chart `aws-load-balancer-controller`, Pod Identity role | Creates ALBs from Ingress objects |
+| `lb-controller` | Helm chart `aws-load-balancer-controller` (`skip_crds = true`), Pod Identity role, Gateway API CRDs, GatewayClass `aws-alb` | CRDs are downloaded from the pinned releases (`gateway_api_version`, `lb_controller_version`) and applied with the `alekc/kubectl` provider **before** the controller starts – it enables its Gateway controllers only if the CRDs exist at startup |
 
-### Stage 02 – monitoring
+### Stage 02 – load balancing, DNS and workloads
+
+`gateways` – shared entry points (namespace `gateway`):
+
+| Resource | Purpose |
+|---|---|
+| `aws_route53_zone.private` | Private zone with the same name as the public one, associated with the VPC (split-horizon) |
+| `data.aws_route53_zone.public` | Existing public zone: ACM validation and public records |
+| `aws_acm_certificate` `wildcard` + validation | `*.<env>.<zone>`, DNS-validated; the Gateway gets the ARN only after it is issued |
+| `LoadBalancerConfiguration` `internal` / `external` | ALB settings: name, scheme, subnets, SG, TLS listener, tags |
+| `Gateway` `internal` | Internal ALB `<cluster>-gw-int`, listener `http:80` |
+| `Gateway` `external` | Internet-facing ALB `<cluster>-gw-ext`, listeners `http:80` and `https:443` |
+| `HTTPRoute` `https-redirect` | HTTP 80 → 301 HTTPS for every public host |
+
+`monitoring` – Grafana and Prometheus on the internal Gateway:
 
 | Resource | Purpose |
 |---|---|
 | `helm_release.kube-prometheus-stack` | Prometheus (10-day retention, 20 GiB `gp3` PVC), Grafana (20 GiB PVC), node-exporter |
-| `kubernetes_ingress_v1` `grafana` / `prometheus` | Ingress group `internal` → one internal ALB, HTTP 80, target type `ip` |
-| `aws_route53_zone.private` | Private zone with the same name as the public one, associated with the VPC |
-| `aws_route53_record` `grafana` / `prometheus` | Aliases `grafana.<env>.internal.<zone>` and `prometheus.<env>.internal.<zone>` → internal ALB |
+| `TargetGroupConfiguration` + `HTTPRoute` `grafana` / `prometheus` | Target type `ip`, health checks `/api/health` and `/-/healthy`, host-based routing |
+| `aws_route53_record` `grafana` / `prometheus` | `grafana.<env>.internal.<zone>`, `prometheus.<env>.internal.<zone>` → internal ALB (private zone) |
+
+`app` – a public application on the external Gateway:
+
+| Resource | Purpose |
+|---|---|
+| `kubernetes_namespace_v1` | Namespace labeled `gateway-access/external=true` |
+| `kubernetes_deployment_v1` + `kubernetes_service_v1` | Pods (readiness probe, requests/limits) behind a ClusterIP Service |
+| `TargetGroupConfiguration` + `HTTPRoute` | Target type `ip`, route on the `https` listener for `<name>.<env>.<zone>` |
+| `aws_route53_record` `public` / `private` | Same alias in both zones, so the name also resolves over the VPN |
 
 ### How stages are connected
 
@@ -172,7 +201,7 @@ flowchart TB
     S1["stage-01<br/>terraform apply"] -->|writes| ST1[("S3<br/>private/ENV/stage-01/infra.tfstate")]
     ST1 -->|terraform_remote_state| S2["stage-02<br/>terraform apply"]
     S2 -->|writes| ST2[("S3<br/>private/ENV/stage-02/infra.tfstate")]
-    ST1 -. "VPC ID, private subnet IDs,<br/>cluster name and endpoint,<br/>internal ALB SG ID" .-> S2
+    ST1 -. "VPC ID, private + public subnet IDs,<br/>cluster name and endpoint,<br/>internal + external ALB SG IDs,<br/>GatewayClass name" .-> S2
 ```
 
 ---
@@ -194,7 +223,8 @@ Versions are pinned in `env/<env>/stage-01/variables.tf` (`locals`):
 |---|---|
 | CoreDNS / kube-proxy / VPC CNI | `v1.12.4-eksbuild.1` / `v1.33.3-eksbuild.6` / `v1.20.2-eksbuild.1` |
 | Pod Identity Agent / Metrics Server / EBS CSI | `v1.3.8-eksbuild.2` / `v0.8.0-eksbuild.2` / `v1.50.1-eksbuild.1` |
-| Cluster Autoscaler chart / LB Controller chart | `9.52.1` / `1.7.2` |
+| Cluster Autoscaler chart / LB Controller chart | `9.52.1` / `3.6.3` |
+| Gateway API CRDs (`gateway_api_version`, lb-controller module) | `v1.6.0` |
 | kube-prometheus-stack chart (stage-02) | `75.15.0` |
 
 ---
@@ -205,7 +235,7 @@ Versions are pinned in `env/<env>/stage-01/variables.tf` (`locals`):
 - AWS CLI v2, `kubectl`, `helm`
 - An OpenVPN-compatible client (AWS VPN Client or OpenVPN Connect)
 - An S3 bucket for Terraform state (the code uses `terraform-states-vv` in `us-east-1`)
-- A **public** Route 53 hosted zone; stage-02 creates a private zone with the same name
+- A **public** Route 53 hosted zone (only looked up); stage-02 creates a private zone with the same name, the wildcard certificate and the records
 - An IAM role for automation (for example a GitHub Actions role); it gets an EKS access entry
 - Server and client certificates for Client VPN imported into ACM **in the same region as the environment**
 
@@ -222,8 +252,8 @@ flowchart LR
     C --> D["Step 4<br/>connect to<br/>Client VPN"]
     D --> E["Step 5<br/>stage-01 full apply:<br/>add-ons, Helm"]
     E --> F["Step 6<br/>kubeconfig<br/>+ checks"]
-    F --> G["Step 7<br/>stage-02 apply:<br/>monitoring, DNS"]
-    G --> H["Step 8<br/>open Grafana<br/>over VPN"]
+    F --> G["Step 7<br/>stage-02 apply:<br/>gateways, monitoring, app"]
+    G --> H["Step 8<br/>open Grafana<br/>and the app"]
 ```
 
 ### Step 1 – Create VPN certificates and import them into ACM
@@ -317,7 +347,7 @@ Import the profile into the AWS VPN Client / OpenVPN Connect and connect. Your m
 
 ### Step 5 – Stage 01, part 2: add-ons and Helm releases
 
-With the VPN connected, run a full apply. Terraform can now reach the private API endpoint and installs the EBS CSI driver, `gp3` StorageClass, Cluster Autoscaler and AWS Load Balancer Controller:
+With the VPN connected, run a full apply. Terraform can now reach the private API endpoint and installs the EBS CSI driver, `gp3` StorageClass, Cluster Autoscaler, the Gateway API CRDs, AWS Load Balancer Controller and the GatewayClass `aws-alb`:
 
 ```bash
 terraform apply
@@ -330,13 +360,14 @@ aws eks update-kubeconfig --name incubator-lab-dev --region us-east-1
 kubectl get nodes -o wide
 kubectl get pods -n kube-system
 kubectl get storageclass
+kubectl get gatewayclass
 ```
 
-Expected: nodes `Ready` with private IPs only; `aws-load-balancer-controller`, `autoscaler-*`, `ebs-csi-*` pods `Running`; `gp3 (default)`.
+Expected: nodes `Ready` with private IPs only; `aws-load-balancer-controller`, `autoscaler-*`, `ebs-csi-*` pods `Running`; `gp3 (default)`; GatewayClass `aws-alb` with `ACCEPTED=True`.
 
 To confirm the API is not reachable from the Internet, disconnect the VPN and run `kubectl get nodes` – it should time out.
 
-### Step 7 – Stage 02: monitoring and private DNS
+### Step 7 – Stage 02: Gateways, monitoring and the app
 
 Still connected to the VPN:
 
@@ -346,20 +377,26 @@ terraform init
 terraform apply
 ```
 
-Stage 02 reads the VPC, subnets, cluster and SG IDs from stage-01 remote state, installs `kube-prometheus-stack`, creates the two Ingresses (one shared internal ALB) and the private Route 53 records.
+Stage 02 reads the VPC, subnets, cluster, SG IDs and GatewayClass from stage-01 remote state and creates, in order: the private zone and the wildcard certificate (waits until it is issued, usually 1–5 minutes), both Gateways (= two ALBs; Terraform waits for `Programmed=True`), the HTTP→HTTPS redirect, `kube-prometheus-stack` with its routes, the app, and all DNS records.
 
 ```bash
-terraform output
+terraform output                       # app_url, grafana_hostname, ALB DNS names
+kubectl get gateway -n gateway         # internal + external, PROGRAMMED=True
+kubectl get httproute -A
 kubectl get pods -n monitoring
-kubectl get ingress -n monitoring
+kubectl get pods -n app
 ```
 
-### Step 8 – Open Grafana and Prometheus
+### Step 8 – Open Grafana, Prometheus and the app
 
 Over the VPN:
 
 - `http://grafana.dev.internal.example.com`
 - `http://prometheus.dev.internal.example.com`
+
+From anywhere (and over the VPN):
+
+- `https://app.dev.example.com` (`http://` redirects to `https://`)
 
 User `admin`; the password is generated randomly by the Grafana chart on first install and stored only in the cluster:
 
@@ -382,7 +419,9 @@ Repeat steps 1–8 in `env/prod/...`, with certificates imported in the prod reg
 | Upgrade Kubernetes | Bump `cluster_version` and the add-on versions in `locals`, apply stage-01 (nodes roll with `max_unavailable = 1`). |
 | Add an operator | Issue a new client certificate from the same CA (`./easyrsa build-client-full <name> nopass`) and give them their own `.ovpn` profile. |
 | Review VPN connections | CloudWatch log group `/aws/client-vpn/<prefix>-<env>`, stream `connections`. |
-| Expose a public app | Create an Ingress with `alb.ingress.kubernetes.io/scheme: internet-facing`, `group.name: public` and the `external_alb_security_group_id` SG from stage-01 outputs. |
+| Expose a public app | Add another `module "app"` call in `env/<env>/stage-02/main.tf` with its own `name`, `image` and `hostname = "<name>.${module.gateways.base_domain}"`. The wildcard certificate and the redirect already cover it. Outside Terraform: an `HTTPRoute` with `parentRefs` = Gateway `external` (namespace `gateway`, `sectionName: https`) from a namespace labeled `gateway-access/external=true`. |
+| Expose an internal (VPN-only) service | `HTTPRoute` on Gateway `internal` (`sectionName: http`) from a namespace labeled `gateway-access/internal=true`, plus a record in the private zone (see the `monitoring` module). |
+| Upgrade LB Controller / Gateway API | Bump `lb_controller_version` (stage-01 `locals`) or `gateway_api_version` (lb-controller module). The CRDs of the matching versions are applied on the next stage-01 apply. Compare the IAM policy in `lbc-controller.tf` with the upstream `docs/install/iam_policy.json` of the new version. |
 
 ---
 
@@ -391,7 +430,7 @@ Repeat steps 1–8 in `env/prod/...`, with certificates imported in the prod reg
 Destroy in reverse order, while connected to the VPN. Kubernetes-level resources must go first: Terraform has no dependency between the Helm releases and the VPN endpoint, so a plain destroy could remove the VPN while it still needs the API.
 
 ```bash
-# 1. Monitoring, Ingresses and the internal ALB
+# 1. Gateways (both ALBs), monitoring, app, certificate, private zone and records
 cd env/dev/stage-02
 terraform destroy
 
@@ -410,5 +449,6 @@ terraform destroy
 
 ## 10. Known issues
 
-- **prod region vs. certificates** – `env/prod/stage-01/terraform.tfvars` sets `region = "eu-central-1"`, but both ACM ARNs are in `us-east-1`. The `client-vpn` preconditions will stop `terraform apply`; import the certificates in `eu-central-1` and update the ARNs.
-- **Internal ALB uses HTTP** – traffic is encrypted only inside the VPN tunnel; inside the VPC (VPN endpoint → ALB → pod) it is plain HTTP. Add an HTTPS listener with an ACM certificate if needed.
+- **Internal ALB uses HTTP** – traffic is encrypted only inside the VPN tunnel; inside the VPC (VPN endpoint → ALB → pod) it is plain HTTP. To add TLS, add the SAN `*.<env>.internal.<zone>` to the wildcard certificate and an `HTTPS:443` listener to the internal `LoadBalancerConfiguration` and Gateway.
+- **Order of stages matters** – stage-02 uses `kubernetes_manifest`, which needs the Gateway API CRDs at plan time, so stage-01 must be applied first. On destroy, stage-02 goes first: the controller must still be running to delete the ALBs, otherwise Gateways stay stuck on their finalizers and the ALBs are orphaned.
+- **Split-horizon DNS** – inside the VPC (and over the VPN) the private zone fully shadows the public one. Every public name that must also work over the VPN needs a record in both zones (the `app` module does this).

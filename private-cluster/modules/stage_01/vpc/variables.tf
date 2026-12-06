@@ -1,8 +1,3 @@
-variable "account_id" {
-  description = "The AWS account ID"
-  type        = string
-  default     = ""
-}
 
 variable "env" {
   description = "The environment"
@@ -40,8 +35,3 @@ variable "vpc_cidr" {
   default     = ""
 }
 
-variable "vpc_id" {
-  description = "The VPC ID"
-  type        = string
-  default     = ""
-}
